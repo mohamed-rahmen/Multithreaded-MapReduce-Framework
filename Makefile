@@ -1,33 +1,26 @@
-CC=g++
-CXX=g++
-RANLIB=ranlib
+CXX ?= g++
+CXXFLAGS ?= -std=c++11 -Wall -Wextra -Wpedantic -O2
+CPPFLAGS += -I.
+THREAD_FLAGS = -pthread
+LIB = libMapReduceFramework.a
+OBJECTS = MapReduceFramework.o Barrier.o
 
-LIBSRC=MapReduceFramework.cpp Barrier.cpp
-LIBOBJ=$(LIBSRC:.cpp=.o)
+.PHONY: all test clean
+all: $(LIB)
 
-INCS=-I.
-CFLAGS = -Wall -std=c++11 -fpermissive  -g $(INCS) 
-CXXFLAGS = -Wall -std=c++11 -fpermissive  -g $(INCS) 
+$(LIB): $(OBJECTS)
+	$(AR) rcs $@ $^
 
-OSMLIB = libMapReduceFramework.a
-TARGETS = $(OSMLIB)
+%.o: %.cpp
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(THREAD_FLAGS) -MMD -MP -c $< -o $@
 
-TAR=tar
-TARFLAGS=-cvf
-TARNAME=ex3.tar
-TARSRCS=$(LIBSRC) Makefile README JobContext.h Barrier.h fileWordCounter_comparison.png
+tests/mapreduce_tests: tests/mapreduce_tests.cpp $(LIB)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(THREAD_FLAGS) $< $(LIB) -o $@
 
-all: $(TARGETS)
-
-$(TARGETS): $(LIBOBJ)
-	$(AR) $(ARFLAGS) $@ $^
-	$(RANLIB) $@
+test: tests/mapreduce_tests
+	./tests/mapreduce_tests
 
 clean:
-	$(RM) $(TARGETS) $(OSMLIB) $(OBJ) $(LIBOBJ) *~ *core
+	$(RM) $(LIB) $(OBJECTS) $(OBJECTS:.o=.d) tests/mapreduce_tests
 
-depend:
-	makedepend -- $(CFLAGS) -- $(SRC) $(LIBSRC)
-
-tar:
-	$(TAR) $(TARFLAGS) $(TARNAME) $(TARSRCS)
+-include $(OBJECTS:.o=.d)

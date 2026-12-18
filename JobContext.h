@@ -1,130 +1,58 @@
-#include <pthread.h>
-#include <atomic>
-#include <set>
-#include <queue>
-#include "Barrier.h"
+#ifndef JOB_CONTEXT_H
+#define JOB_CONTEXT_H
 #include "MapReduceFramework.h"
+#include "Barrier.h"
+#include <atomic>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <thread>
 
+struct JobContext;
 
-typedef struct JobContext job;
-
-typedef std::vector<IntermediatePair> pairsVec;
-
-/**
- * a struct decribing the thread context that a thread belong to
- */
-struct ThreadContext
-{
-    ThreadContext(int id, JobContext* jobContext)
-            : ID(id), _doneJob(false),
-              _threadMutex(PTHREAD_MUTEX_INITIALIZER), _jobContext(jobContext),
-              _IntermediatePairs(std::vector<IntermediatePair>())
-    {}
-
-
-    /**
-     * Destructor of the Thread context
-     */
-    ~ThreadContext()
-    {
-        pthread_mutex_destroy(&_threadMutex);
-    }
-
-
+struct ThreadContext {
+    ThreadContext(int id, JobContext* job) : ID(id), _jobContext(job) {}
     int ID;
-    bool _doneJob;
-    pthread_mutex_t _threadMutex;
-    job* _jobContext;
-    pairsVec _IntermediatePairs;
-    std::pair<K1*, V1*> _pair{};
-};
-/**
- * Struct decribing the thread and its properties
- */
-struct Thread
-{
-    Thread(int id, JobContext* jobContext)
-            : _threadContext(ThreadContext(id, jobContext))
-    {}
-
-
-    pthread_t _thread{};
-    ThreadContext _threadContext;
+    JobContext* _jobContext;
+    IntermediateVec _IntermediatePairs;
 };
 
-/**
- * A job context struct where it contains all the shared details of the job
- * the threads do.
- */
-struct JobContext
-{
-    JobContext(int threadsNum, const MapReduceClient& client,
-               const InputVec& inputVec, OutputVec& outputVec)
-            : _jobState(new JobState), _multiThreadLevel(threadsNum), _client(client),
-              _inputVec(inputVec), _outputVec(outputVec), _outputMutex(PTHREAD_MUTEX_INITIALIZER),
-              _switchStateMutex(PTHREAD_MUTEX_INITIALIZER), _mapCount(0), _shuffleCount(0),
-              _reduceCount(0), _pairsCount(0), _mapDoneCount(0), _reduceDoneCount(0),
-              _barrier(Barrier(threadsNum))
-    {
-        _jobState->stage = UNDEFINED_STAGE;
-        _jobState->percentage = 0.0;
-
-        for (int i = 0; i < _multiThreadLevel; ++i)
-        {
-            _threads.push_back(new Thread(i, this));
-        }
+struct JobContext {
+    JobContext(int threads, const MapReduceClient& client,
+               const InputVec& input, OutputVec& output)
+        : _multiThreadLevel(threads), _client(client), _inputVec(input),
+          _outputVec(output), _barrier(threads) {
+        for (int i = 0; i < threads; ++i)
+            _contexts.emplace_back(new ThreadContext(i, this));
     }
 
-    /**
-     * JobContext destructor
-     */
-    ~JobContext()
-    {
-        delete _jobState;
-        pthread_mutex_destroy(&_outputMutex);
-        for (auto& _thread : _threads)
-        {
-            delete _thread;
-        }
-
-    }
-
-    /**
-     * where we update the keys vectors after they are done shuffling in order
-     * to use the reduce on them.
-     */
-    void updateKeys()
-    {
-        for (std::pair<K2* const, std::vector<V2*>>& v : _IntermediateMap)
-        {
-            _keysVec.push_back(v.first);
-        }
-    }
-
-
-    JobState* _jobState{};
-
-    int _multiThreadLevel;
-
+    const int _multiThreadLevel;
     const MapReduceClient& _client;
     const InputVec& _inputVec;
     OutputVec& _outputVec;
 
-    pthread_mutex_t _outputMutex;
-    pthread_mutex_t _switchStateMutex;
-
-    std::atomic<int> _mapCount; //atomic counter for the map elements
-    std::atomic<int> _shuffleCount; //atomic counter for the shuffle elements
-    std::atomic<int> _reduceCount; //atomic counter for the reduce elements
-    std::atomic<int> _pairsCount; //atomic counter for element in the IntermediateMap
-    std::atomic<int> _mapDoneCount; //atomic counter for element after finishing map stag
-    std::atomic<int> _reduceDoneCount; //atomic counter for element after finishing reduce stage
-
-    std::vector<Thread*> _threads{};
-    std::vector<K2*> _keysVec{}; // a vector that has key that are produced after finishing
-                                 // the shuffling stage in order to help when using the reduce
-                                 // function.
-    IntermediateMap _IntermediateMap{};
-
+    std::mutex _outputMutex;
+    std::mutex _stateMutex;
+    stage_t _stage = MAP_STAGE;
+    std::atomic<size_t> _mapCount{0}, _mapDoneCount{0};
+    std::atomic<size_t> _pairsCount{0}, _shuffleCount{0};
+    std::atomic<size_t> _reduceCount{0}, _reduceDoneCount{0};
+    std::vector<std::unique_ptr<ThreadContext>> _contexts;
+    std::vector<std::thread> _threads;
+    IntermediateMap _IntermediateMap;
+    std::vector<IntermediateMap::const_iterator> _groups;
     Barrier _barrier;
+    std::once_flag _joined;
+
+    // No worker may enter a barrier before all workers have been created.
+    std::mutex _startMutex;
+    std::condition_variable _startCV;
+    bool _started = false;
+    bool _cancelStart = false;
+
+    void setStage(stage_t stage) {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        _stage = stage;
+    }
 };
+#endif

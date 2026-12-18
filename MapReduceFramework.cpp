@@ -1,259 +1,134 @@
-#include <iostream>
 #include "MapReduceFramework.h"
 #include "JobContext.h"
+#include <stdexcept>
 
-#define JOB_CONTEXT_CAST(arg) JobContext *jc = (JobContext *)arg
-#define THREAD_CONTEXT_CAST(arg) ThreadContext *tc = (ThreadContext *)arg
-#define ERROR_HANDLER(statement, errorMsg) if (statement != 0) {errorExit(errorMsg);}
-#define CREATION_FAILER "system error: Fail to create thread"
-#define JOIN_FAILER "system error: Fail to join thread"
-#define MUTEX_FAILER "system error: Fail to lock or unlock thread"
-
-void* reduceThread(void* arg);
-
-/**
- * ethis function is called when stumbling upon an error and it exits the program
- * showing an error message
- * @param errorMsg: error message we show
- */
-void errorExit(const std::string& errorMsg)
-{
-    std::cerr << errorMsg << std::endl;
-    exit(1);
-}
-
-
-/**
- * This function creates (K2*, V2*)pair
- * @param key : key that allows us to compare the elements and sort them
- * @param value : value that represents the value of each key
- * @param context that the pair belongs to
- */
-void emit2(K2* key, V2* value, void* context)
-{
-    THREAD_CONTEXT_CAST(context);
-    ERROR_HANDLER(pthread_mutex_lock(&tc->_threadMutex), MUTEX_FAILER)
+void emit2(K2* key, V2* value, void* context) {
+    auto* tc = static_cast<ThreadContext*>(context);
+    // Each worker owns its own intermediate vector during map.
     tc->_IntermediatePairs.emplace_back(key, value);
-    tc->_jobContext->_pairsCount++;
-    ERROR_HANDLER(pthread_mutex_unlock(&tc->_threadMutex), MUTEX_FAILER)
+    ++tc->_jobContext->_pairsCount;
 }
 
-
-/**
- * This function creates (K3*, V3*)pair
- * @param key that allows us to compare the elements and sort them
- * @param value V3 value that represents the value of each key
- * @param context that the pair belongs to
- */
-void emit3(K3* key, V3* value, void* context)
-{
-    THREAD_CONTEXT_CAST(context);
-    ERROR_HANDLER(pthread_mutex_lock(&tc->_jobContext->_outputMutex), MUTEX_FAILER)
-    tc->_jobContext->_outputVec.emplace_back(key, value);
-    ERROR_HANDLER(pthread_mutex_unlock(&tc->_jobContext->_outputMutex), MUTEX_FAILER)
+void emit3(K3* key, V3* value, void* context) {
+    auto* tc = static_cast<ThreadContext*>(context);
+    auto* jc = tc->_jobContext;
+    std::lock_guard<std::mutex> lock(jc->_outputMutex);
+    jc->_outputVec.emplace_back(key, value);
 }
 
-
-/**
- * mapping function that we apply on each element in order to produce the Intermediate elements
- * @param arg: The Thread context
- * @return a null pointer
- */
-void* mapThread(void* arg)
-{
-    THREAD_CONTEXT_CAST(arg);
-    JobContext* jc = tc->_jobContext;
-
-    int idx = jc->_mapCount++;
-    while (idx < (int) jc->_inputVec.size())
-    {
-        tc->_pair = jc->_inputVec[idx];
-        tc->_jobContext->_client.map(tc->_pair.first, tc->_pair.second, arg);
-        jc->_mapDoneCount++;
-        idx = jc->_mapCount++;
+namespace {
+void mapThread(ThreadContext* tc) {
+    auto* jc = tc->_jobContext;
+    for (;;) {
+        const auto idx = jc->_mapCount.fetch_add(1);
+        if (idx >= jc->_inputVec.size()) break;
+        const auto& pair = jc->_inputVec[idx];
+        jc->_client.map(pair.first, pair.second, tc);
+        ++jc->_mapDoneCount;
     }
-    jc->_barrier.barrier();
-    reduceThread(arg);
-    return nullptr;
 }
 
+void shuffleThread(JobContext* jc) {
+    jc->setStage(SHUFFLE_STAGE);
+    for (auto& tc : jc->_contexts) {
+        for (const auto& pair : tc->_IntermediatePairs) {
+            jc->_IntermediateMap[pair.first].push_back(pair.second);
+            ++jc->_shuffleCount;
+        }
+        tc->_IntermediatePairs.clear();
+    }
+    // The map is immutable after this phase; workers read distinct groups.
+    for (auto it = jc->_IntermediateMap.cbegin();
+         it != jc->_IntermediateMap.cend(); ++it)
+        jc->_groups.push_back(it);
+    jc->setStage(REDUCE_STAGE);
+}
 
-/**
- * This phase reads the Map phase output and combines them into a single IntermediateMap
- * where we basically sort the elements of the Intermediate pairs
- * @param arg: The Thread context
- * @return a nullpointer and we update our IntermediateMap
- */
-void* shuffleThread(void* arg)
-{
-    JOB_CONTEXT_CAST(arg);
-    int x = 0;
-    while (true)
+void reduceThread(ThreadContext* tc) {
+    auto* jc = tc->_jobContext;
+    for (;;) {
+        const auto idx = jc->_reduceCount.fetch_add(1);
+        if (idx >= jc->_groups.size()) break;
+        const auto group = jc->_groups[idx];
+        jc->_client.reduce(group->first, group->second, tc);
+        ++jc->_reduceDoneCount;
+    }
+}
+
+void worker(ThreadContext* tc) {
+    auto* jc = tc->_jobContext;
     {
+        std::unique_lock<std::mutex> lock(jc->_startMutex);
+        jc->_startCV.wait(lock, [jc] { return jc->_started || jc->_cancelStart; });
+        if (jc->_cancelStart) return;
+    }
+    // All workers map, one groups, then all workers reduce. Two barrier
+    // phases eliminate the original polling loop and zero-output deadlock.
+    mapThread(tc);
+    jc->_barrier.barrier();
+    if (tc->ID == 0) shuffleThread(jc);
+    jc->_barrier.barrier();
+    reduceThread(tc);
+}
 
-        if (x == 1)
+float progress(size_t done, size_t total) {
+    return total == 0 ? 100.0f :
+        static_cast<float>(100.0 * static_cast<double>(done) / total);
+}
+}
+
+JobHandle startMapReduceJob(const MapReduceClient& client, const InputVec& input,
+                            OutputVec& output, int multiThreadLevel) {
+    if (multiThreadLevel < 1)
+        throw std::invalid_argument("multiThreadLevel must be positive");
+    std::unique_ptr<JobContext> jc(new JobContext(multiThreadLevel, client, input, output));
+    jc->_threads.reserve(multiThreadLevel);
+    try {
+        for (const auto& tc : jc->_contexts)
+            jc->_threads.emplace_back(worker, tc.get());
+    } catch (...) {
         {
+            std::lock_guard<std::mutex> lock(jc->_startMutex);
+            jc->_cancelStart = true;
+        }
+        jc->_startCV.notify_all();
+        for (auto& thread : jc->_threads) thread.join();
+        throw;
+    }
+    {
+        std::lock_guard<std::mutex> lock(jc->_startMutex);
+        jc->_started = true;
+    }
+    jc->_startCV.notify_all();
+    return jc.release();
+}
+
+void waitForJob(JobHandle job) {
+    auto* jc = static_cast<JobContext*>(job);
+    std::call_once(jc->_joined, [jc] {
+        for (auto& thread : jc->_threads) thread.join();
+    });
+}
+
+void getJobState(JobHandle job, JobState* state) {
+    auto* jc = static_cast<JobContext*>(job);
+    std::lock_guard<std::mutex> lock(jc->_stateMutex);
+    state->stage = jc->_stage;
+    switch (state->stage) {
+        case MAP_STAGE:
+            state->percentage = progress(jc->_mapDoneCount.load(), jc->_inputVec.size());
             break;
-        }
-        for (int i = 0; i < (int) jc->_threads.size() - 1; ++i)
-        {
-            if (jc->_jobState->stage == SHUFFLE_STAGE && jc->_shuffleCount == jc->_pairsCount)
-            {
-                x = 1;
-                break;
-            }
-            if (jc->_mapDoneCount == (int)jc->_inputVec.size() && jc->_pairsCount != 0)
-            {
-                ERROR_HANDLER(pthread_mutex_lock(&jc->_switchStateMutex), MUTEX_FAILER)
-                jc->_jobState->stage = SHUFFLE_STAGE;
-                ERROR_HANDLER(pthread_mutex_unlock(&jc->_switchStateMutex), MUTEX_FAILER)
-            }
-            Thread* currentThread = jc->_threads[i];
-            ERROR_HANDLER(pthread_mutex_lock(&currentThread->_threadContext._threadMutex),
-                          MUTEX_FAILER)
-
-            for (auto pair : currentThread->_threadContext._IntermediatePairs)
-            {
-                jc->_IntermediateMap[pair.first].push_back(pair.second);
-                jc->_shuffleCount++;
-            }
-
-            currentThread->_threadContext._IntermediatePairs.clear();
-            ERROR_HANDLER(pthread_mutex_unlock(&currentThread->_threadContext._threadMutex),
-                          MUTEX_FAILER)
-        }
-    }
-    jc->updateKeys();
-    jc->_jobState->stage = REDUCE_STAGE;
-    jc->_barrier.barrier();
-    reduceThread(&jc->_threads[jc->_multiThreadLevel - 1]->_threadContext);
-    return nullptr;
-}
-
-
-/**
- * this function is applied to each of the sorted sequences of
-   intermediary elements that are in the IntermediateMap, producing a sequence of output elements.
- * @param arg: The Thread context
- * @return a nullpointer and we update our reduce map
- */
-void* reduceThread(void* arg)
-{
-    THREAD_CONTEXT_CAST(arg);
-    JobContext* jc = tc->_jobContext;
-
-    int idx = jc->_reduceCount++;
-    while (idx < (int) jc->_keysVec.size())
-    {
-        K2* key = jc->_keysVec[idx];
-        jc->_client.reduce(key, jc->_IntermediateMap[key], arg);
-        jc->_reduceDoneCount++;
-        idx = jc->_reduceCount++;
-    }
-    tc->_doneJob = true;
-    return nullptr;
-}
-
-
-/**
- * this function creates the threads according to the number we want to be created
- * @param jc the job context the threads would belong to
- * @param threadsNum the number of threads we want to create
- * @param f pointer to the function we want the threads to do
- */
-void createThreads(JobContext* jc, int threadsNum, void* (* f)(void*))
-{
-    for (int i = 0; i < threadsNum; ++i)
-    {
-        ERROR_HANDLER(pthread_create(&jc->_threads[i]->_thread, nullptr, f,
-                                     &jc->_threads[i]->_threadContext), CREATION_FAILER)
+        case SHUFFLE_STAGE:
+            state->percentage = progress(jc->_shuffleCount.load(), jc->_pairsCount.load());
+            break;
+        case REDUCE_STAGE:
+            state->percentage = progress(jc->_reduceDoneCount.load(), jc->_groups.size());
+            break;
+        default: state->percentage = 0.0f;
     }
 }
 
-
-/**
- * An identifier of a running job. Returned when starting a job and used by other framework
- * functions.
- * @param client: The implementation of MapReduceClient class, in other words the task that the
-                    framework should run.
- * @param inputVec the vector that has the input elements that we want to do their job
- * @param outputVec the output result would be stored in this vector
- * @param multiThreadLevel  the number of threads we to create
- * @return a job handle object
- */
-JobHandle
-startMapReduceJob(const MapReduceClient& client, const InputVec& inputVec, OutputVec& outputVec,
-                  int multiThreadLevel)
-{
-    auto* jobHandle = new JobContext(multiThreadLevel, client, inputVec, outputVec);
-    jobHandle->_jobState->stage = MAP_STAGE;
-    createThreads(jobHandle, multiThreadLevel - 1, mapThread);
-    ERROR_HANDLER(pthread_create(&jobHandle->_threads[multiThreadLevel - 1]->_thread,
-                                 nullptr, shuffleThread, jobHandle), CREATION_FAILER)
-    return jobHandle;
-}
-
-
-/**
- * This function receives a job handle and wait until it is finished
- * @param job the job object it is applied on
- */
-void waitForJob(JobHandle job)
-{
-    JOB_CONTEXT_CAST(job);
-    for (int i = 0; i < jc->_multiThreadLevel; ++i)
-    {
-        int res = pthread_join(jc->_threads[i]->_thread, nullptr);
-        if (res != 0 && res != ESRCH)
-        {
-            std::cerr << JOIN_FAILER << std::endl;
-            exit(1);
-        }
-    }
-}
-
-
-/**
- * The job state is updated here, where both the percentage and the state of the job
- * is updated after checking the number of elements that are present in our maps(finished mapping
- * or sorting)
- * @param job: The job context
- * @param state: the state of the current job
- */
-void getJobState(JobHandle job, JobState* state)
-{
-    JOB_CONTEXT_CAST(job);
-    ERROR_HANDLER(pthread_mutex_lock(&jc->_switchStateMutex), MUTEX_FAILER)
-
-    if (jc->_jobState->stage == MAP_STAGE)
-    {
-        jc->_jobState->percentage = (float) jc->_mapDoneCount.load() / jc->_inputVec.size() * 100;
-    }
-
-    if (jc->_jobState->stage == SHUFFLE_STAGE)
-    {
-        jc->_jobState->percentage = (float) jc->_shuffleCount.load() / jc->_pairsCount * 100;
-    }
-
-    if (jc->_jobState->stage == REDUCE_STAGE)
-    {
-        jc->_jobState->percentage = (float) jc->_reduceDoneCount.load() / jc->_keysVec.size() * 100;
-    }
-
-    state->stage = jc->_jobState->stage;
-    state->percentage = jc->_jobState->percentage;
-    ERROR_HANDLER(pthread_mutex_unlock(&jc->_switchStateMutex), MUTEX_FAILER)
-}
-
-
-/**
- * this function deletes all the threads and the classes that are related to the job
- * after the job is done
- * @param job we finished
- */
-void closeJobHandle(JobHandle job)
-{
-    JOB_CONTEXT_CAST(job);
+void closeJobHandle(JobHandle job) {
     waitForJob(job);
-    delete jc;
+    delete static_cast<JobContext*>(job);
 }

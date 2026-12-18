@@ -1,48 +1,37 @@
 #include "Barrier.h"
 #include <cstdlib>
 #include <cstdio>
+#include <stdexcept>
 
-Barrier::Barrier(int numThreads)
- : mutex(PTHREAD_MUTEX_INITIALIZER)
- , cv(PTHREAD_COND_INITIALIZER)
- , count(0)
- , numThreads(numThreads)
-{ }
-
-
-Barrier::~Barrier()
-{
-	if (pthread_mutex_destroy(&mutex) != 0) {
-		fprintf(stderr, "[[Barrier]] error on pthread_mutex_destroy");
-		exit(1);
-	}
-	if (pthread_cond_destroy(&cv) != 0){
-		fprintf(stderr, "[[Barrier]] error on pthread_cond_destroy");
-		exit(1);
-	}
+namespace {
+void check(int result) {
+    if (result != 0) {
+        std::fprintf(stderr, "Barrier: pthread operation failed (%d)\n", result);
+        std::abort();
+    }
+}
 }
 
-
-void Barrier::barrier()
-{
-	if (pthread_mutex_lock(&mutex) != 0){
-		fprintf(stderr, "[[Barrier]] error on pthread_mutex_lock");
-		exit(1);
-	}
-	if (++count < numThreads) {
-		if (pthread_cond_wait(&cv, &mutex) != 0){
-			fprintf(stderr, "[[Barrier]] error on pthread_cond_wait");
-			exit(1);
-		}
-	} else {
-		count = 0;
-		if (pthread_cond_broadcast(&cv) != 0) {
-			fprintf(stderr, "[[Barrier]] error on pthread_cond_broadcast");
-			exit(1);
-		}
-	}
-	if (pthread_mutex_unlock(&mutex) != 0) {
-		fprintf(stderr, "[[Barrier]] error on pthread_mutex_unlock");
-		exit(1);
-	}
+Barrier::Barrier(int threads)
+    : count(0), numThreads(threads), generation(0) {
+    if (threads < 1) throw std::invalid_argument("threads must be positive");
+    check(pthread_mutex_init(&mutex, nullptr));
+    check(pthread_cond_init(&cv, nullptr));
+}
+Barrier::~Barrier() {
+    check(pthread_cond_destroy(&cv));
+    check(pthread_mutex_destroy(&mutex));
+}
+void Barrier::barrier() {
+    check(pthread_mutex_lock(&mutex));
+    const auto enteredGeneration = generation;
+    if (++count == numThreads) {
+        count = 0;
+        ++generation;
+        check(pthread_cond_broadcast(&cv));
+    } else {
+        while (generation == enteredGeneration)
+            check(pthread_cond_wait(&cv, &mutex));
+    }
+    check(pthread_mutex_unlock(&mutex));
 }
